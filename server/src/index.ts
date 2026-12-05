@@ -5,6 +5,7 @@ import cors from 'cors';
 import dotenv from 'dotenv';
 import path from 'path';
 import setupSocket from './socket';
+import { issueAdminToken } from './adminAuth';
 
 dotenv.config({ path: path.join(__dirname, '../.env') });
 
@@ -38,6 +39,20 @@ const router = express.Router();
 // Health Check
 router.get('/health', (req, res) => {
     res.status(200).send('OK');
+});
+
+// The controller's admin token. Under /controller, so on hr.rdcc.ai nginx has
+// already signed the caller in and set X-Auth-Email (it blanks that header on
+// every other path). No header, no token: see adminAuth.ts.
+router.get('/controller/api/session', (req, res) => {
+    const email = (req.get('x-auth-email') || '').trim();
+    res.set('Cache-Control', 'no-store');
+    if (!email) {
+        res.status(401).json({ error: 'Not signed in' });
+        return;
+    }
+    const role = req.get('x-auth-role') || '';
+    res.json({ email: email.toLowerCase(), hr: role === 'HR_ADMIN', ...issueAdminToken(email, role) });
 });
 
 // Serve static assets in production

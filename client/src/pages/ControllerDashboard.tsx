@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useSocket } from '../contexts/SocketContext';
 import { withBase, playerJoinUrl } from '../basePath';
 
@@ -19,8 +19,63 @@ interface AllocationResult {
 
 const ControllerDashboard: React.FC = () => {
     const socket = useSocket();
-    const [isAuthenticated, setIsAuthenticated] = useState(false);
-    const [passwordInput, setPasswordInput] = useState('');
+
+    // Who is signed in. On hr.rdcc.ai nginx signs the person in before this
+    // page loads; the server then hands out a short-lived token that goes with
+    // every admin command (server/src/adminAuth.ts). Refreshed every 4 minutes,
+    // so HR revoking a game admin locks them out within 10.
+    const [admin, setAdmin] = useState<{ email: string; hr: boolean } | null>(null);
+    const [signInProblem, setSignInProblem] = useState('');
+    const tokenRef = useRef('');
+    const isAuthenticated = admin !== null;
+
+    // Who runs the game now. One game at a time, run by one person.
+    const [ownerInfo, setOwnerInfo] = useState<{ owner: string | null; phase: string; ownerIdle: boolean } | null>(null);
+
+    useEffect(() => {
+        let stopped = false;
+        const fetchSession = async () => {
+            try {
+                const res = await fetch(withBase('/controller/api/session'), { cache: 'no-store', credentials: 'same-origin' });
+                if (!res.ok) throw new Error(String(res.status));
+                const body = await res.json();
+                if (stopped) return;
+                tokenRef.current = body.token;
+                setAdmin({ email: body.email, hr: Boolean(body.hr) });
+                setSignInProblem('');
+            } catch {
+                if (stopped) return;
+                tokenRef.current = '';
+                setAdmin(null);
+                setSignInProblem('Your admin access could not be confirmed. It may have been revoked, or your sign-in has expired.');
+            }
+        };
+        fetchSession();
+        const timer = setInterval(fetchSession, 4 * 60 * 1000);
+        return () => { stopped = true; clearInterval(timer); };
+    }, []);
+
+    // Announce this page to the server once signed in, and follow who runs the game.
+    useEffect(() => {
+        if (!socket || !isAuthenticated) return;
+        socket.emit('admin_hello', tokenRef.current);
+        const onStatus = (st: { owner: string | null; phase: string; ownerIdle: boolean }) => setOwnerInfo(st);
+        const onSignedOut = () => {
+            tokenRef.current = '';
+            setAdmin(null);
+            setSignInProblem('Your admin sign-in has expired or been revoked.');
+        };
+        socket.on('admin_status', onStatus);
+        socket.on('admin_signed_out', onSignedOut);
+        // A reconnect drops the socket out of the admins' room: rejoin.
+        const onConnect = () => socket.emit('admin_hello', tokenRef.current);
+        socket.on('connect', onConnect);
+        return () => {
+            socket.off('admin_status', onStatus);
+            socket.off('admin_signed_out', onSignedOut);
+            socket.off('connect', onConnect);
+        };
+    }, [socket, isAuthenticated]);
 
     // Game Data
     const [gameState, setGameState] = useState<any>(null);
@@ -41,7 +96,7 @@ const ControllerDashboard: React.FC = () => {
         if (!isAuthenticated) return;
 
         socket.emit('get_initial_state');
-        socket.emit('admin_get_join_link', 'admin123');
+        socket.emit('admin_get_join_link', tokenRef.current);
 
         socket.on('join_link', ({ code }: { code: string }) => {
             setJoinCode(code);
@@ -159,24 +214,14 @@ const ControllerDashboard: React.FC = () => {
         return () => { socket.off('financials_updated', handleUpdate); };
     }, [socket, gameState?.currentQuarter, gameState?.currentMonthWithinQuarter]);
 
-    const handleLogin = (e: React.FormEvent) => {
-        e.preventDefault();
-        // Simple client-side check for demo, real auth should be on connection/token
-        if (passwordInput === 'admin123') {
-            setIsAuthenticated(true);
-        } else {
-            alert("Invalid Password");
-        }
-    };
-
     const startPreroll = () => {
-        if (socket) socket.emit('admin_set_phase', { phase: 'QUARTER_PREROLL', password: 'admin123' });
+        if (socket) socket.emit('admin_set_phase', { phase: 'QUARTER_PREROLL', token: tokenRef.current });
     };
 
     const [isProcessing, setIsProcessing] = useState(false);
 
     const openBidding = () => {
-        if (socket) socket.emit('admin_set_phase', { phase: 'QUARTER_START', password: 'admin123' });
+        if (socket) socket.emit('admin_set_phase', { phase: 'QUARTER_START', token: tokenRef.current });
     };
 
     // Reset IS "new game, new link" — the server rotates the code as part of
@@ -187,7 +232,7 @@ const ControllerDashboard: React.FC = () => {
             'Start a new game?\n\nThis erases the current teams, bids and results, and issues a NEW player link. '
             + 'The link you shared for this game will stop working.'
         )) return;
-        socket.emit('admin_reset_game', 'admin123');
+        socket.emit('admin_reset_game', tokenRef.current);
         setAllocations([]);
         setMsg('New game started — share the new player link below.');
     };
@@ -210,32 +255,47 @@ const ControllerDashboard: React.FC = () => {
         if (socket && gameState) {
             setIsProcessing(true);
             setMsg("Processing...");
-            socket.emit('admin_process_allocations', { quarterId: gameState.currentQuarter || 1 });
+            socket.emit('admin_process_allocations', { quarterId: gameState.currentQuarter || 1, token: tokenRef.current });
             setTimeout(() => setIsProcessing(false), 2000);
         }
     };
     const handleProcessAllocation = processAllocations;
 
-    // LOGIN SCREEN
+    // Not (or no longer) signed in as a game admin. On hr.rdcc.ai nginx sends
+    // anyone without a sign-in to the portal first, so reloading is all it takes.
     if (!isAuthenticated) {
         return (
             <div className="min-h-screen bg-gray-900 flex items-center justify-center p-4">
-                <form onSubmit={handleLogin} className="bg-gray-800 p-8 rounded shadow-lg border border-gray-700 w-full max-w-sm">
-                    <h1 className="text-2xl font-bold text-white mb-6 text-center">Admin Login</h1>
-                    <input
-                        type="password"
-                        value={passwordInput}
-                        onChange={e => setPasswordInput(e.target.value)}
-                        placeholder="Admin Password"
-                        className="w-full p-3 rounded bg-gray-700 text-white border border-gray-600 mb-4 focus:ring-2 focus:ring-blue-500 outline-none"
-                    />
-                    <button type="submit" className="w-full bg-blue-600 hover:bg-blue-500 text-white font-bold py-3 rounded">
-                        Enter Controller
-                    </button>
-                </form>
+                <div className="bg-gray-800 p-8 rounded shadow-lg border border-gray-700 w-full max-w-md text-center">
+                    <h1 className="text-2xl font-bold text-white mb-4">Admin Controller</h1>
+                    {signInProblem ? (
+                        <>
+                            <p className="text-gray-300 text-sm mb-6">{signInProblem}</p>
+                            <button
+                                onClick={() => window.location.reload()}
+                                className="w-full bg-blue-600 hover:bg-blue-500 text-white font-bold py-3 rounded"
+                            >
+                                Sign in again
+                            </button>
+                        </>
+                    ) : (
+                        <p className="text-gray-400 text-sm">Checking your admin access…</p>
+                    )}
+                </div>
             </div>
         );
     }
+
+    const owner = ownerInfo?.owner ?? null;
+    const iRunIt = owner !== null && owner === admin?.email;
+    const someoneElse = owner !== null && !iRunIt;
+    const canTakeOver = someoneElse && Boolean(admin?.hr || gameState?.phase === 'GAME_OVER' || ownerInfo?.ownerIdle);
+    const takeOver = () => {
+        if (!socket) return;
+        if (!window.confirm(`Take over this game from ${owner}?\n\nThey will no longer be able to run it.`)) return;
+        socket.emit('admin_take_over', tokenRef.current);
+        socket.emit('admin_get_join_link', tokenRef.current);
+    };
 
     if (!gameState) return <div className="text-white p-10">Loading Controller State...</div>;
 
@@ -263,6 +323,24 @@ const ControllerDashboard: React.FC = () => {
                 </div>
             </div>
 
+            {/* Who is signed in, and who runs this game. */}
+            <div className={`mb-6 p-4 rounded-lg border text-sm flex flex-wrap items-center justify-between gap-3 ${someoneElse ? 'bg-amber-900/30 border-amber-600 text-amber-100' : 'bg-gray-800 border-gray-700 text-gray-300'}`}>
+                <div>
+                    Signed in as <span className="font-bold text-white">{admin?.email}</span>{admin?.hr ? ' (HR)' : ''}.{' '}
+                    {iRunIt && <>You are running this game.</>}
+                    {!owner && <>Nobody is running this game yet. Your first action makes it yours.</>}
+                    {someoneElse && (
+                        <>This game is being run by <span className="font-bold text-white">{owner}</span>. You can watch, but not change it
+                            {canTakeOver ? '.' : ' until they end it.'}</>
+                    )}
+                </div>
+                {canTakeOver && (
+                    <button onClick={takeOver} className="bg-amber-600 hover:bg-amber-500 text-white font-bold py-2 px-4 rounded">
+                        Take over this game
+                    </button>
+                )}
+            </div>
+
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
                 {/* Left Col: Financials Data (Wider) */}
                 <div className="lg:col-span-8 space-y-6">
@@ -273,7 +351,7 @@ const ControllerDashboard: React.FC = () => {
                         <FinancialsTable
                             data={financialsData}
                             forceRefresh={() => socket?.emit('get_all_month_financials', { quarterId: gameState.currentQuarter || 1, monthId: gameState.currentMonthWithinQuarter || 1 })}
-                            onRecalculate={() => socket?.emit('admin_recalculate_financials', { quarterId: gameState.currentQuarter || 1 })}
+                            onRecalculate={() => socket?.emit('admin_recalculate_financials', { quarterId: gameState.currentQuarter || 1, token: tokenRef.current })}
                         />
                     </div>
 
@@ -302,8 +380,9 @@ const ControllerDashboard: React.FC = () => {
                         </div>
                     )}
 
-                    {/* Player link for the game running now */}
-                    <div className="bg-gray-800 p-6 rounded-lg border border-gray-700">
+                    {/* Player link for the game running now. Only for the person
+                        running it: the server sends nobody else the code. */}
+                    {!someoneElse && <div className="bg-gray-800 p-6 rounded-lg border border-gray-700">
                         <h3 className="text-xl font-bold mb-1 text-gray-200">Player Link</h3>
                         <p className="text-xs text-gray-400 mb-4">
                             Share this with the teams. It works until you start a new game.
@@ -331,10 +410,11 @@ const ControllerDashboard: React.FC = () => {
                         ) : (
                             <p className="text-gray-500 text-sm italic">Loading link…</p>
                         )}
-                    </div>
+                    </div>}
 
-                    {/* Game Controls */}
-                    <div className="bg-gray-800 p-6 rounded-lg border border-gray-700">
+                    {/* Game Controls. Disabled for anyone but the person running
+                        the game; the server refuses them anyway. */}
+                    <fieldset disabled={someoneElse} className={`bg-gray-800 p-6 rounded-lg border border-gray-700 min-w-0 ${someoneElse ? 'opacity-50' : ''}`}>
                         <h3 className="text-xl font-bold mb-4 text-gray-200">Game Flow Control</h3>
 
                         <div className="space-y-4">
@@ -377,7 +457,7 @@ const ControllerDashboard: React.FC = () => {
 
                             {gameState.phase === 'MONTH_START' && (
                                 <button
-                                    onClick={() => socket?.emit('admin_set_phase', { phase: 'CUSTOMER_AUCTION_PREROLL', password: 'admin123' })}
+                                    onClick={() => socket?.emit('admin_set_phase', { phase: 'CUSTOMER_AUCTION_PREROLL', token: tokenRef.current })}
                                     className="w-full bg-purple-600 hover:bg-purple-500 text-white font-bold py-3 rounded shadow-lg"
                                 >
                                     Start Sale Auction - M{gameState.currentMonthWithinQuarter || 1}
@@ -390,7 +470,7 @@ const ControllerDashboard: React.FC = () => {
                                         <span className="animate-pulse">●</span> Teams: "Get Ready for Auction..."
                                     </div>
                                     <button
-                                        onClick={() => socket?.emit('admin_set_phase', { phase: 'CUSTOMER_AUCTION', password: 'admin123' })}
+                                        onClick={() => socket?.emit('admin_set_phase', { phase: 'CUSTOMER_AUCTION', token: tokenRef.current })}
                                         className="w-full bg-pink-600 hover:bg-pink-500 text-white font-bold py-3 rounded shadow-lg animate-pulse"
                                     >
                                         START CUSTOMER AUCTION
@@ -404,7 +484,7 @@ const ControllerDashboard: React.FC = () => {
                                         Monitor Auction Bids
                                     </div>
                                     <button
-                                        onClick={() => socket?.emit('admin_process_customer_allocations', { quarterId: gameState.currentQuarter || 1 })}
+                                        onClick={() => socket?.emit('admin_process_customer_allocations', { quarterId: gameState.currentQuarter || 1, token: tokenRef.current })}
                                         className="w-full bg-pink-600 hover:bg-pink-500 text-white font-bold py-3 rounded shadow-lg animate-pulse"
                                     >
                                         Declare Sales Auction - M{gameState.currentMonthWithinQuarter || 1}
@@ -415,19 +495,19 @@ const ControllerDashboard: React.FC = () => {
                             {gameState.phase === 'MONTH_END' && (
                                 <div className="space-y-2">
                                     <button
-                                        onClick={() => socket?.emit('admin_recalculate_financials', { quarterId: gameState.currentQuarter || 1 })}
+                                        onClick={() => socket?.emit('admin_recalculate_financials', { quarterId: gameState.currentQuarter || 1, token: tokenRef.current })}
                                         className="w-full bg-yellow-600 hover:bg-yellow-500 text-white font-bold py-2 px-4 rounded text-sm shadow mb-2"
                                     >
                                         🔄 Recalculate Financials
                                     </button>
                                     <button
-                                        onClick={() => socket?.emit('admin_advance_month', { quarterId: gameState.currentQuarter || 1 })}
+                                        onClick={() => socket?.emit('admin_advance_month', { quarterId: gameState.currentQuarter || 1, token: tokenRef.current })}
                                         className="w-full bg-green-600 hover:bg-green-500 text-white font-bold py-3 px-4 rounded text-sm shadow"
                                     >
                                         Increment Month
                                     </button>
                                     <button
-                                        onClick={() => socket?.emit('admin_end_game', 'admin123')}
+                                        onClick={() => socket?.emit('admin_end_game', tokenRef.current)}
                                         className="w-full bg-red-700 hover:bg-red-600 text-white font-bold py-2 px-4 rounded text-sm shadow mt-4 border border-red-500"
                                     >
                                         🏁 END GAME NOW
@@ -460,7 +540,7 @@ const ControllerDashboard: React.FC = () => {
                                 Start New Game (new player link)
                             </button>
                         </div>
-                    </div>
+                    </fieldset>
 
                     {/* Progress: Team List */}
                     <div className="bg-gray-800 p-4 rounded-lg border border-gray-700 mb-6">

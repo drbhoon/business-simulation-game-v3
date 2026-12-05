@@ -132,6 +132,17 @@ INSERT OR IGNORE INTO game_state (id, current_quarter, phase) VALUES (1, 0, 'LOB
         } catch (err: any) {
             if (!/duplicate column name/i.test(err?.message || '')) throw err;
         }
+        // Who is running the game, and when they last did anything (see
+        // adminAuth.ts): one game at a time, by one person. Same idempotent
+        // pattern as join_code above.
+        for (const column of ['owner_email TEXT', 'owner_seen_at TEXT']) {
+            try {
+                await query(`ALTER TABLE game_state ADD COLUMN ${column}`);
+                console.log(`[DB] added game_state.${column.split(' ')[0]}`);
+            } catch (err: any) {
+                if (!/duplicate column name/i.test(err?.message || '')) throw err;
+            }
+        }
         // Mints one if the row has none, so the controller always has a link
         // to hand out — including on the very first boot after this deploy.
         console.log(`[DB] player join code for the current game: ${await getJoinCode()}`);

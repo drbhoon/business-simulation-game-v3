@@ -1,7 +1,7 @@
 import { Server, Socket } from 'socket.io';
 import * as LobbyController from '../../controllers/lobbyController';
-
-const adminPassword = () => process.env.StartGamePassword || 'admin123';
+import { adminFromToken, ownerStatus } from '../../adminAuth';
+import { ADMIN_ROOM, gate } from '../adminGate';
 
 export function handleLobbyEvents(io: Server, socket: Socket) {
     // Join Lobby (General Room)
@@ -77,12 +77,31 @@ export function handleLobbyEvents(io: Server, socket: Socket) {
         }
     });
 
-    // Admin: Start Game
-    socket.on('admin_start_game', async (password: string) => {
-        if (password !== (process.env.StartGamePassword || 'admin123')) {
-            socket.emit('error_message', 'Invalid admin password');
+    // Admin: a controller page has opened. Joins the admins' room and is told
+    // who runs the game, without claiming it: looking is not running.
+    socket.on('admin_hello', async (token: string) => {
+        const admin = adminFromToken(token);
+        if (!admin) {
+            socket.emit('admin_signed_out', 'Your admin sign-in has expired. Reload the page to sign in again.');
             return;
         }
+        socket.join(ADMIN_ROOM);
+        try {
+            socket.emit('admin_status', await ownerStatus());
+        } catch (err) {
+            console.error(err);
+        }
+    });
+
+    // Admin: become the person running this game. Allowed when nobody runs
+    // it, it has ended, its owner has been idle 12 hours, or you are HR.
+    socket.on('admin_take_over', async (token: string) => {
+        await gate(io, socket, token, 'take_over', 'took over the game');
+    });
+
+    // Admin: Start Game
+    socket.on('admin_start_game', async (token: string) => {
+        if (!await gate(io, socket, token, 'act', 'start game')) return;
 
         try {
             // Logic to transition to Quarter Start
@@ -94,11 +113,8 @@ export function handleLobbyEvents(io: Server, socket: Socket) {
     });
 
     // Admin: Set Phase (Generic)
-    socket.on('admin_set_phase', async (data: { phase: string, password: string }) => {
-        if (data.password !== (process.env.StartGamePassword || 'admin123')) {
-            socket.emit('error_message', 'Invalid admin password');
-            return;
-        }
+    socket.on('admin_set_phase', async (data: { phase: string, token: string }) => {
+        if (!await gate(io, socket, data?.token, 'act', `phase ${data?.phase}`)) return;
         try {
             const newState = await LobbyController.updateGamePhase(data.phase);
             io.emit('game_state_update', newState);
@@ -110,11 +126,8 @@ export function handleLobbyEvents(io: Server, socket: Socket) {
     // Admin: the link to hand to players for the game running now.
     // Controller-only — it is emitted to the asking socket, never broadcast,
     // so it does not travel to every connected player.
-    socket.on('admin_get_join_link', async (password: string) => {
-        if (password !== adminPassword()) {
-            socket.emit('error_message', 'Invalid admin password');
-            return;
-        }
+    socket.on('admin_get_join_link', async (token: string) => {
+        if (!await gate(io, socket, token, 'read', 'player link')) return;
         try {
             socket.emit('join_link', { code: await LobbyController.getJoinCode() });
         } catch (err) {
@@ -124,11 +137,8 @@ export function handleLobbyEvents(io: Server, socket: Socket) {
     });
 
     // Admin: Reset Game — ends this game, starts a clean one on a NEW link.
-    socket.on('admin_reset_game', async (password: string) => {
-        if (password !== adminPassword()) {
-            socket.emit('error_message', 'Invalid admin password');
-            return;
-        }
+    socket.on('admin_reset_game', async (token: string) => {
+        if (!await gate(io, socket, token, 'new_game', 'new game')) return;
 
         try {
             const newState = await LobbyController.resetGame();

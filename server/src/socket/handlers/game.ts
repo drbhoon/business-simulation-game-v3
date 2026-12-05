@@ -2,6 +2,7 @@ import { Server, Socket } from 'socket.io';
 import * as QuarterController from '../../controllers/quarterController';
 import * as LobbyController from '../../controllers/lobbyController';
 import { getAllTeamsFinancials, getAllTeamsCumulativeFinancials } from '../../controllers/financialsController';
+import { gate } from '../adminGate';
 
 export function handleGameEvents(io: Server, socket: Socket) {
     // ...
@@ -57,7 +58,8 @@ export function handleGameEvents(io: Server, socket: Socket) {
         }
     });
 
-    socket.on('admin_process_allocations', async (data: { quarterId: number }) => {
+    socket.on('admin_process_allocations', async (data: { quarterId: number, token: string }) => {
+        if (!await gate(io, socket, data?.token, 'act', 'process allocations Q' + data?.quarterId)) return;
         try {
             // GUARD: Check Phase first
             const currentState = await LobbyController.getGameState();
@@ -138,7 +140,8 @@ export function handleGameEvents(io: Server, socket: Socket) {
         }
     });
 
-    socket.on('admin_process_customer_allocations', async (data: { quarterId: number }) => {
+    socket.on('admin_process_customer_allocations', async (data: { quarterId: number, token: string }) => {
+        if (!await gate(io, socket, data?.token, 'act', 'process customer allocations Q' + data?.quarterId)) return;
         try {
             await QuarterController.processCustomerAllocations(data.quarterId);
 
@@ -239,7 +242,8 @@ export function handleGameEvents(io: Server, socket: Socket) {
 
     // --- Month End / Next Month Handlers ---
 
-    socket.on('admin_recalculate_financials', async (data: { quarterId: number }) => {
+    socket.on('admin_recalculate_financials', async (data: { quarterId: number, token: string }) => {
+        if (!await gate(io, socket, data?.token, 'act', 'recalculate financials Q' + data?.quarterId)) return;
         try {
             // Force recalculation for Current Month
             const gs = await LobbyController.getGameState();
@@ -264,7 +268,8 @@ export function handleGameEvents(io: Server, socket: Socket) {
         }
     });
 
-    socket.on('admin_advance_month', async (data: { quarterId: number }) => {
+    socket.on('admin_advance_month', async (data: { quarterId: number, token: string }) => {
+        if (!await gate(io, socket, data?.token, 'act', 'advance month Q' + data?.quarterId)) return;
         try {
             const gs = await LobbyController.getGameState();
             const currentMonth = gs.currentMonthWithinQuarter || 1;
@@ -315,8 +320,8 @@ export function handleGameEvents(io: Server, socket: Socket) {
             socket.emit('error_message', "Advance Month failed: " + err.message);
         }
     });
-    socket.on('admin_end_game', async (password: string) => {
-        if (password !== 'admin123') return; // Basic Auth
+    socket.on('admin_end_game', async (token: string) => {
+        if (!await gate(io, socket, token, 'act', 'end game')) return;
         try {
             console.log('[Admin] Ending Game');
             await query(`UPDATE game_state SET phase = 'GAME_OVER' WHERE id=1`);
